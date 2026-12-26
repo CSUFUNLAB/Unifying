@@ -327,7 +327,7 @@ def load_data_unsup(dpath, **kwargs):
     return X, y, cinfo
 
 
-def load_mnist(path, seed=None):
+def load_mnist(path, seed=None, download=True):
     random_seed = 1
     torch.backends.cudnn.enabled = False
     torch.manual_seed(random_seed)
@@ -336,9 +336,9 @@ def load_mnist(path, seed=None):
         torchvision.transforms.Normalize((0.1307,), (0.3081,)),
         torchvision.transforms.Lambda(lambda x: torch.flatten(x))])
     ## training data
-    train_set = torchvision.datasets.MNIST(path, train=True, download=True, transform=train_transform)
+    train_set = torchvision.datasets.MNIST(path, train=True, download=download, transform=train_transform)
     ## test data
-    test_set = torchvision.datasets.MNIST(path, train=False, download=True, transform=train_transform)
+    test_set = torchvision.datasets.MNIST(path, train=False, download=download, transform=train_transform)
 
     if seed is not None:
         pidx = np.random.RandomState(seed).permutation(len(train_set.data))
@@ -347,24 +347,19 @@ def load_mnist(path, seed=None):
     return train_set, test_set
 
 
-def load_cifar10(path, seed=None):
+def load_cifar10(path, seed=None, download=True):
     random_seed = 1
     torch.backends.cudnn.enabled = False
     torch.manual_seed(random_seed)
-    # train_transform = torchvision.transforms.Compose([
-    #     torchvision.transforms.ToTensor(),
-    #     torchvision.transforms.Normalize((0.1307,), (0.3081,)),
-    #     torchvision.transforms.Lambda(lambda x: torch.flatten(x))])
     train_transform = torchvision.transforms.Compose([
-        # torchvision.transforms.Resize(224),  # ResNet 默认输入 224x224
         torchvision.transforms.ToTensor(),
         torchvision.transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[
             0.229, 0.224, 0.225])
     ])
     ## training data
-    train_set = torchvision.datasets.CIFAR10(path, train=True, download=True, transform=train_transform)
+    train_set = torchvision.datasets.CIFAR10(path, train=True, download=download, transform=train_transform)
     ## test data
-    test_set = torchvision.datasets.CIFAR10(path, train=False, download=True, transform=train_transform)
+    test_set = torchvision.datasets.CIFAR10(path, train=False, download=download, transform=train_transform)
 
     if seed is not None:
         pidx = np.random.RandomState(seed).permutation(len(train_set.data))

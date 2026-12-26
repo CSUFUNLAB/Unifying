@@ -1,5 +1,7 @@
-import pickle
 import copy
+import json
+import os
+import pickle
 import numpy as np
 from sklearn.model_selection import train_test_split
 import torch
@@ -8,36 +10,32 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, random_split
 
 from fl_model import utils
-from fl_model.federated import init_learning_models, train_local_models, aggregate_global_model, \
-    predict_by_global_model, add_ni_noise, data_partition_dir
+from fl_model.federated import (
+    init_learning_models,
+    train_local_models,
+    aggregate_global_model,
+    predict_by_global_model,
+    add_ni_noise,
+    data_partition_dir,
+)
 from fl_model.mnist_model import MNISTModel
-from util.utils import determine_place, load_data
+from util.utils import determine_place
 
 
 def generate_constrained_random_numbers(num_agents, total_sum, min_val=100, max_val=None):
-    # 如果没有指定 max_val，默认设置为 min_val + (total_sum / num_agents) * 2（避免过大）
     if max_val is None:
         max_val = min_val + int((total_sum / num_agents) * 2)
 
-    # 生成 Dirichlet 分布的随机数（总和=1）
     weights = np.random.RandomState(42).dirichlet(np.ones(num_agents))
-
-    # 计算每个数的初始值（在 [min_val, max_val) 范围内）
     numbers = min_val + (max_val - min_val) * weights
-
-    # 调整总和为 total_sum
     current_sum = np.sum(numbers)
     numbers = (numbers / current_sum) * total_sum
-
-    # 四舍五入并转换为整数
     numbers = np.round(numbers).astype(int)
 
-    # 修正总和误差（可能差 ±1）
     diff = total_sum - np.sum(numbers)
     if diff != 0:
-        numbers[-1] += diff  # 在最后一个数上调整
+        numbers[-1] += diff
 
-    # 确保所有数 >= min_val
     for i in range(num_agents):
         if numbers[i] < min_val:
             numbers[i] = min_val
@@ -47,223 +45,273 @@ def generate_constrained_random_numbers(num_agents, total_sum, min_val=100, max_
 
 def calculate_sla_violation_rate(y_pred, alpha, beta):
     """
-    计算SLA违反率
+    Calculate SLA violation rate nu_{k,n} for predicted/allocated values against [alpha, beta].
 
-    参数:
-    y_pred -- 预测值，形状为 (D_n,) 的数组，其中 D_n 是样本数
-    alpha -- SLA的下限 [
-    beta -- SLA的上限 ]
+    Args:
+        y_pred: 1D array-like of allocated resource values.
+        alpha: Lower SLA bound.
+        beta: Upper SLA bound.
 
-    返回:
-    SLA违反率 ν_k,n
+    Returns:
+        Fraction of entries outside [alpha, beta] in [0, 1].
     """
-    # 计算是否违反SLA的指示函数
-    violation_indicator = np.logical_or(
-        y_pred < alpha, y_pred > beta).astype(int)
-
-    # 计算违反率
-    sla_violation_rate = np.sum(violation_indicator) / len(y_pred)
-
-    return sla_violation_rate
+    y_arr = np.asarray(y_pred, dtype=np.float64)
+    if y_arr.size == 0:
+        return 0.0
+    violation_indicator = np.logical_or(y_arr < alpha, y_arr > beta).astype(np.float64)
+    return float(np.mean(violation_indicator))
 
 
 class WirelessFL:
-    def __init__(self, device, data, num_agents, state_dim, max_bandwidth, min_bandwidth, max_power, min_power,
-                 max_energy, iteration=100, curr_fl_task='', is_noniid=False):
-        self.trans_power = np.array(
-            data['All_clients_transmission_power_info'])
-        self.server_trans_power = 100 * self.trans_power
-        self.Gaussian_noise = 1.0e-08
-        self.upload_data_size = 5.0e4
-        self.download_data_size = 1.0e4
-        self.channel_gain = np.array(data['G'])
-        # self.bandwidth = np.array(data['All_clients_bandwidth_info'])
-        self.data_set = np.array(list(data['All_clients_dataset_info']))
-        self.cpu_freq = np.array(data['f'])[0]  # unit: Hz
-        self.cpu_cycles = 20
+    """
+    Wireless Federated Learning POMDP environment aligned with the paper formulation:
+      - 6-dimensional per-client state:
+          s_n^t = [delay, residual_energy, uplink_channel_gain_g, downlink_channel_gain_h,
+                   delta_acc, gradient_norm]
+      - 3-dimensional per-client action (normalized in [0, 1]^3):
+          a_n^t = [B_norm, P_norm, beta_prob]
+          mapped to bandwidth B in [min_bandwidth, max_bandwidth],
+          uplink power P in [min_power, max_power],
+          and binary client selection indicator beta in {0, 1}.
+      - Shannon capacity formulas for uplink/downlink delay and uplink energy:
+          T_up   = S_up / (B * log2(1 + P * g / (N0 * B)))
+          T_down = S_down / (B * log2(1 + P_server * h / (N0 * B)))
+          E_up   = P * T_up = (P * S_up) / (B * log2(1 + P * g / (N0 * B)))
+      - Composite reward (Eq. 39) with R1..R7 and two SLA violation penalty terms.
+    """
+
+    STATE_DIM_PAPER = 6
+
+    def __init__(
+        self,
+        device,
+        data,
+        num_agents,
+        state_dim=6,
+        max_bandwidth=5.0e4,
+        min_bandwidth=1.0e3,
+        max_power=1.5,
+        min_power=1.0e-03,
+        max_energy=2.0e2,
+        iteration=100,
+        curr_fl_task="mnist",
+        is_noniid=False,
+        server_tx_power=10.0,
+        dirichlet_alpha=1.0,
+        seed=42,
+        data_dir="data",
+        offline=False,
+        split_manifest=None,
+        reward_weights=None,
+    ):
+        if state_dim != self.STATE_DIM_PAPER:
+            raise ValueError(
+                f"Paper POMDP state requires state_dim={self.STATE_DIM_PAPER} "
+                f"([delay, residual_energy, g, h, delta_acc, gradient_norm]), got {state_dim}."
+            )
+
+        self.seed = int(seed)
+        self.data_dir = data_dir
+        self.offline = bool(offline)
+        self.dirichlet_alpha = float(dirichlet_alpha)
+        self.split_manifest = split_manifest
+        self.curr_fl_task = curr_fl_task
+        self.is_noniid = bool(is_noniid)
+
+        self.trans_power = np.array(data["All_clients_transmission_power_info"], dtype=np.float64)
+        # Edge server downlink transmission power P_s (Watts), constant scalar as defined in paper
+        self.server_trans_power = float(server_tx_power)
+        self.Gaussian_noise = 1.0e-08  # N0 (W/Hz)
+        self.upload_data_size = 5.0e4  # S_up (bits)
+        self.download_data_size = 1.0e4  # S_down (bits)
+
+        # Independent uplink (g) and downlink (h) channel gains
+        if "G" in data:
+            self.uplink_channel_gain = np.array(data["G"], dtype=np.float64)
+        elif "g" in data:
+            self.uplink_channel_gain = np.array(data["g"], dtype=np.float64)
+        else:
+            raise KeyError("Channel data must contain uplink channel gain 'G' (or 'g').")
+
+        if "H" in data:
+            self.downlink_channel_gain = np.array(data["H"], dtype=np.float64)
+        elif "h" in data:
+            self.downlink_channel_gain = np.array(data["h"], dtype=np.float64)
+        else:
+            # Deterministically derive independent Rayleigh-faded downlink channel gains
+            # when legacy .mat files only store uplink 'G'.
+            rng_h = np.random.RandomState(self.seed + 1001)
+            scale = np.maximum(np.mean(self.uplink_channel_gain), 1e-12)
+            self.downlink_channel_gain = rng_h.exponential(
+                scale=scale, size=self.uplink_channel_gain.shape
+            ).astype(np.float64)
+
+        # Backward-compatible alias pointing to uplink gain
+        self.channel_gain = self.uplink_channel_gain
+
+        self.data_set = np.array(data["All_clients_dataset_info"], dtype=np.float64)
+        self.cpu_freq = np.array(data["f"], dtype=np.float64).reshape(-1)  # Hz
+        self.cpu_cycles = 20.0
         self.capacitance_coefficient = 1.0e-28
         self.number_of_local_epochs = 1
+
         self.state = None
+        self.residual_energies = None
         self.last_state_bandwidth = None
-        self.num_agents = num_agents
-        self.max_bandwidth = max_bandwidth
-        self.min_bandwidth = min_bandwidth
-        self.bandwidth_base_number = determine_place(self.max_bandwidth)
-        self.max_power = max_power
-        self.min_power = min_power
         self.last_state_power = None
         self.last_state_accuracy = None
         self.last_state_gradient_norm = None
-        self.init_gradient_norm = 1
-        self.last_error_rate = np.random.rand(1)
-        self.max_energy = max_energy
+        self.last_step_info = {}
 
-        # [delay, energy, self.channel_gain[t, i], client_selection, accuracy_change, gradient_magnitude, new_accuracy]
-        self.state_dim = state_dim
-
-        # Federated Learning Data
+        self.num_agents = int(num_agents)
+        self.max_bandwidth = float(max_bandwidth)
+        self.min_bandwidth = float(min_bandwidth)
+        self.bandwidth_base_number = float(determine_place(self.max_bandwidth))
+        self.max_power = float(max_power)
+        self.min_power = float(min_power)
+        self.init_gradient_norm = 1.0
+        self.max_energy = float(max_energy)
+        self.state_dim = int(state_dim)
         self.device = device
-        # self.train_data, self.test_data = load_data()
-        # self.client_datasets = self.split_data()
-        # self.global_model = None
 
-        # FL configuration
-        if 'mnist' in curr_fl_task.lower():
+        # Paper reward weights (Eq. 39): all positive since R1..R5 are signed penalties and R6..R7 are positive gains
+        default_weights = {
+            "alpha1": 1.0,
+            "alpha2": 0.1,
+            "alpha3": 0.2,
+            "alpha4": 0.5,
+            "alpha5": 1.0,
+            "alpha6": 1.0,
+            "alpha7": 1.0,
+            "lambda1": 0.2,
+            "lambda_sla_b": 1.0,
+            "lambda_sla_p": 1.0,
+            "omega1": 0.5,
+            "omega2": 0.3,
+            "omega3": 0.2,
+            "phi_min": 0.3,
+            "b_alpha1": -5.0,
+            "b_alpha2": -7.0,
+            "p_beta1": -0.2,
+            "p_beta2": -0.1,
+        }
+        if reward_weights is not None:
+            default_weights.update(reward_weights)
+        self.reward_weights = default_weights
+
+        # Optional fixed split manifest
+        manifest_data = None
+        if self.split_manifest and os.path.exists(self.split_manifest):
+            with open(self.split_manifest, "r", encoding="utf-8") as f:
+                manifest_data = json.load(f)
+
+        # Federated learning task configuration
+        task_lower = curr_fl_task.lower()
+        if "mnist" in task_lower:
             self.learning_rate = 1e-3
             self.loss_function = nn.CrossEntropyLoss
             self.optim_function = torch.optim.Adam
             self.init_func = utils.initnw
-            self.final_metric = 'err_rate'
+            self.final_metric = "err_rate"
             self.n_test_samples = 1000
-            # self.train_set.data.shape=torch.Size([60000, 28, 28])
-            self.datanumber = (np.random.RandomState(42).randint(
-                100, 1000, self.num_agents) / 5).astype(int)
-            # self.datanumber = np.array([(60000//self.num_agents) for _ in range(self.num_agents)])
+            self.datanumber = (
+                np.random.RandomState(42).randint(100, 1000, self.num_agents) / 5
+            ).astype(int)
             self.in_size = 784
             self.out_size = 10
             self.numberofneuron = 128
             self.iter_iters = 5
             self.batch_size_train = 16
-            self.train_set, self.test_set = utils.load_mnist('data/')
-            self.fl_model = 'fnn'
+            self.train_set, self.test_set = utils.load_mnist(
+                self.data_dir, download=not self.offline
+            )
+            self.fl_model = "fnn"
             self.iter_epochs = 1
-            # indice_type = 2 表示事先切分好Client的数据 indice_type = 1 表示按照datanumber进行划分Client数据集
             self.indice_type = 1
 
             if is_noniid:
-                print('Non-IID data generation (MNIST)')
-                dnum_sim = (np.random.RandomState(42).randint(
-                    100, 1000, num_agents) * 5).astype(int)
-                k_weights_noise = np.log(dnum_sim.max() / dnum_sim) + 1
-                k_weights_noise = k_weights_noise / k_weights_noise.sum()
-
-                niid_type = 'dir'  # {dir, gaus}
-                if niid_type == 'gaus':
-                    p_list = [500]  # [0, 100, 500, 1000]
-                elif niid_type == 'dir':
-                    p_list = [1]  # , 0.75, 0.5]
+                print(
+                    f"Non-IID data generation (MNIST, Dirichlet alpha={self.dirichlet_alpha})"
+                )
+                if manifest_data is not None and "client_indices" in manifest_data:
+                    self.train_set = [
+                        torch.utils.data.Subset(self.train_set, idxs)
+                        for idxs in manifest_data["client_indices"]
+                    ]
+                    self.datanumber = np.array(
+                        [len(idxs) for idxs in manifest_data["client_indices"]],
+                        dtype=int,
+                    )
                 else:
-                    raise
-                # # process local data: add noise to make it non-iid
-
-                for p_niid in p_list:
-                    # print(p_niid)
-                    # load datasets and manipulate noise
                     train_set = self.train_set
+                    train_datas, train_labels, _ = data_partition_dir(
+                        train_set,
+                        self.datanumber,
+                        10,
+                        alpha=self.dirichlet_alpha,
+                        seed=123,
+                    )
                     train_sets = []
-                    for user in range(num_agents):
+                    for user in range(self.num_agents):
                         d_indices = torch.arange(
-                            sum(self.datanumber[:user]), sum(self.datanumber[:user + 1]))
-                        train_sets.append(
-                            torch.utils.data.Subset(train_set, d_indices))
-
-                    # add noise
-                    if niid_type == 'gaus':
-                        train_sets = add_ni_noise(
-                            train_sets, self.datanumber, p_niid, k_weights_noise, seed=123)
-                    elif niid_type == 'dir':
-                        train_datas, train_labels, statistic = data_partition_dir(
-                            train_set, self.datanumber, 10, alpha=p_niid, seed=123
+                            int(sum(self.datanumber[:user])),
+                            int(sum(self.datanumber[: user + 1])),
                         )
-                        for u in range(num_agents):
-                            train_sets[u].dataset.data[train_sets[u].indices] = train_datas[u]
-                            train_sets[u].dataset.targets[train_sets[u].indices] = train_labels[u]
+                        subset = torch.utils.data.Subset(train_set, d_indices)
+                        subset.dataset.data[subset.indices] = train_datas[user]
+                        subset.dataset.targets[subset.indices] = train_labels[user]
+                        train_sets.append(subset)
                     self.train_set = train_sets
 
-        elif 'cifar10' in curr_fl_task.lower():
+        elif "cifar10" in task_lower:
             self.learning_rate = 1e-3
             self.loss_function = nn.CrossEntropyLoss
             self.optim_function = torch.optim.Adam
             self.init_func = utils.initnw
-            self.final_metric = 'acc'
+            self.final_metric = "acc"
             self.n_test_samples = 1000
-            self.datanumber = (np.random.RandomState(42).randint(
-                100, 4000, self.num_agents) / 5).astype(int)
+            self.datanumber = (
+                np.random.RandomState(42).randint(100, 4000, self.num_agents) / 5
+            ).astype(int)
             self.in_size = 3
             self.out_size = 10
             self.numberofneuron = 50
             self.iter_iters = 5
             self.batch_size_train = 32
-            self.train_set, self.test_set = utils.load_cifar10('data/')
-            self.fl_model = 'cnn'
+            self.train_set, self.test_set = utils.load_cifar10(
+                self.data_dir, download=not self.offline
+            )
+            self.fl_model = "cnn"
             self.iter_epochs = 1
-            # indice_type = 2 表示事先切分好Client的数据 indice_type = 1 表示按照datanumber进行划分Client数据集
             self.indice_type = 1
-        elif 'airq' in curr_fl_task.lower():
-            self.learning_rate = 8e-4
-            self.loss_function = nn.MSELoss
-            self.optim_function = torch.optim.Adam
-            self.init_func = None
-            self.final_metric = 'rmse'
-            self.n_test_samples = 1000
-            self.datanumber = (np.random.RandomState(42).randint(
-                100, 1000, self.num_agents) / 5).astype(int)
-            self.in_size = 8
-            self.out_size = 1
-            self.numberofneuron = 50
-            self.iter_iters = 5
-            self.batch_size_train = 40
-            self.fl_model = 'fnn'
-            self.iter_epochs = 1
 
-            class AirQualityDataset(torch.utils.data.Dataset):
-                """Face Landmarks dataset."""
-
-                def __init__(self, x, y):
-                    """
-                    Args:
-                        csv_file (string): Path to the csv file with annotations.
-                        root_dir (string): Directory with all the images.
-                        transform (callable, optional): Optional transform to be applied
-                            on a sample.
-                    """
-                    self.data = x
-                    self.targets = y
-
-                def __len__(self):
-                    return len(self.data)
-
-                def __getitem__(self, idx):
-                    return self.data[idx], self.targets[idx]
-
-            data_all = pickle.load(
-                open('./datasets/AirQualityUCI_proccessed.p', 'rb'))
-            self.train_set = AirQualityDataset(
-                data_all['X_train'], data_all['y_train'])  # training data
-            self.test_set = AirQualityDataset(
-                data_all['X_test'], data_all['y_test'])  # test data
-            # indice_type = 2 表示事先切分好Client的数据 indice_type = 1 表示按照datanumber进行划分Client数据集
-            self.indice_type = 2
-        elif 'tmd' in curr_fl_task.lower():
+        elif "tmd" in task_lower:
             self.learning_rate = 1e-3
             self.loss_function = nn.CrossEntropyLoss
             self.optim_function = torch.optim.Adam
             self.init_func = utils.initnw
-            self.final_metric = 'acc'
+            self.final_metric = "acc"
             self.n_test_samples = 1000
             self.in_size = 13
             self.out_size = 5
             self.numberofneuron = 128
             self.iter_iters = 5
             self.batch_size_train = 32
-            self.fl_model = 'gru'
+            self.fl_model = "gru"
             self.iter_epochs = 1
 
             class TMDDataset(torch.utils.data.Dataset):
-                """Face Landmarks dataset."""
-
                 def __init__(self, x, y):
-                    """
-                    Args:
-                        csv_file (string): Path to the csv file with annotations.
-                        root_dir (string): Directory with all the images.
-                        transform (callable, optional): Optional transform to be applied
-                            on a sample.
-                    """
-                    self.data = torch.tensor(x, dtype=torch.float32).unsqueeze(
-                        1) if not torch.is_tensor(x) else x.float()
-                    self.targets = torch.tensor(
-                        y, dtype=torch.int64) if not torch.is_tensor(y) else y.int()
+                    self.data = (
+                        torch.tensor(x, dtype=torch.float32).unsqueeze(1)
+                        if not torch.is_tensor(x)
+                        else x.float()
+                    )
+                    self.targets = (
+                        torch.tensor(y, dtype=torch.int64)
+                        if not torch.is_tensor(y)
+                        else y.long()
+                    )
 
                 def __len__(self):
                     return len(self.data)
@@ -271,332 +319,346 @@ class WirelessFL:
                 def __getitem__(self, idx):
                     return self.data[idx], self.targets[idx]
 
-            data_all = pickle.load(open('data/TMD/tmd_dict.pickle', 'rb'))
+            tmd_path = os.path.join(self.data_dir, "TMD", "tmd_dict.pickle")
+            if not os.path.exists(tmd_path):
+                raise FileNotFoundError(
+                    f"Missing TMD pickle at {tmd_path}. Run scripts/prepare_data.py to prepare it."
+                )
+            with open(tmd_path, "rb") as f:
+                data_all = pickle.load(f)
 
-            # self.train_set = TMDDataset(data_all['train_x'], data_all['train_y'])  # training data
-            dataset = TMDDataset(
-                data_all['train_x'], data_all['train_y'])  # training data
-            # 分层抽样划分（严格IID）
+            dataset = TMDDataset(data_all["train_x"], data_all["train_y"])
             client_datasets = []
             remaining_indices = np.arange(len(dataset))
-            remaining_targets = data_all['train_y']
+            remaining_targets = np.asarray(data_all["train_y"])
             for i in range(self.num_agents):
                 if i < self.num_agents - 1:
-                    # 计算当前客户端应分到的样本数
                     split_size = len(dataset) // self.num_agents
-                    # 分层抽样（stratify=remaining_targets保证分布一致）
                     idx, remaining_indices, _, remaining_targets = train_test_split(
                         remaining_indices,
                         remaining_targets,
                         test_size=len(remaining_indices) - split_size,
-                        stratify=remaining_targets
+                        stratify=remaining_targets,
+                        random_state=42 + i,
                     )
                 else:
-                    # 最后一个客户端取剩余数据
                     idx = remaining_indices
                 client_datasets.append(torch.utils.data.Subset(dataset, idx))
-            # 验证客户端分布
-            # for i, client_data in enumerate(client_datasets):
-            #     client_labels = [dataset.targets[idx] for idx in client_data.indices]
-            #     label_dist = np.bincount(client_labels, minlength=5)
-            #     print(f"Client {i}: size={len(client_data)}, labels={label_dist}")
 
             self.train_set = torch.utils.data.ConcatDataset(client_datasets)
-
-            self.test_set = TMDDataset(
-                data_all['test_x'], data_all['test_y'])  # test data
-            # TODO init_tmd
-            # self.datanumber = (np.random.RandomState(42).randint(100, 1000, self.num_agents) / 5).astype(int)
-            # self.datanumber = np.array([(len(self.train_set)//self.num_agents) for _ in range(self.num_agents)])
+            self.test_set = TMDDataset(data_all["test_x"], data_all["test_y"])
+            self.n_test_samples = min(self.n_test_samples, len(self.test_set))
             self.datanumber = np.array(
-                [(len(self.train_set) // self.num_agents) for _ in range(self.num_agents)])
-            # self.datanumber = generate_constrained_random_numbers(self.num_agents, total_sum=4125, min_val=50, max_val=1000)
-            # indice_type = 2 表示事先切分好Client的数据 indice_type = 1 表示按照datanumber进行划分Client数据集
+                [len(ds) for ds in client_datasets], dtype=int
+            )
             self.indice_type = 2
         else:
-            raise
+            raise ValueError(f"Unsupported FL task: {curr_fl_task}")
+
+        self.last_error_rate = 1.0 if self.final_metric == "err_rate" else 0.0
         self.nets, self.global_net = None, None
-        self.success_mat = np.zeros((iteration, self.num_agents))
+        self.success_mat = np.zeros((iteration, self.num_agents), dtype=np.int64)
         self.reset()
 
-    def split_data(self):
-        # Split training data among clients
-        client_datasets = random_split(self.train_data, [len(
-            self.train_data) // self.num_agents] * self.num_agents)
-        return client_datasets
-
     def reset(self):
-        # Initialize global model
-        # self.global_model = MNISTModel(self.device)
-        self.nets, self.global_net = init_learning_models(nuser=self.num_agents,
-                                                          isize=self.in_size,
-                                                          hsize=self.numberofneuron,
-                                                          osize=self.out_size,
-                                                          lrate=self.learning_rate,
-                                                          lossfunc=self.loss_function,
-                                                          optimizer=self.optim_function,
-                                                          initfunc=self.init_func,
-                                                          seed=1234,
-                                                          fl_model=self.fl_model,
-                                                          device=self.device
-                                                          )
-        # Initialize state: [delay, energy, self.channel_gain[t, i], accuracy_change, gradient_magnitude]
-        self.state = np.zeros((self.num_agents, self.state_dim))
-        self.state[:, 1] = self.max_energy  # Initialize energy
-        self.last_state_bandwidth = np.random.uniform(self.min_bandwidth, self.max_bandwidth, self.num_agents)
-        self.last_state_power = np.random.uniform(self.min_power, self.max_power, self.num_agents)
-        self.last_state_accuracy = np.ones(self.num_agents)
-        self.last_state_gradient_norm = self.init_gradient_norm * np.ones(self.num_agents)
-        return self.state
+        self.nets, self.global_net = init_learning_models(
+            nuser=self.num_agents,
+            isize=self.in_size,
+            hsize=self.numberofneuron,
+            osize=self.out_size,
+            lrate=self.learning_rate,
+            lossfunc=self.loss_function,
+            optimizer=self.optim_function,
+            initfunc=self.init_func,
+            seed=1234,
+            fl_model=self.fl_model,
+            device=self.device,
+        )
+        self.success_mat = np.zeros_like(self.success_mat)
+        self.residual_energies = np.full(self.num_agents, self.max_energy, dtype=np.float64)
 
-    def local_train(self, client_id):
-        dataset = self.client_datasets[client_id]
-        dataloader = DataLoader(dataset, batch_size=128,
-                                shuffle=True, pin_memory=True)
-        model = MNISTModel(self.device)
-        model.load_state_dict(self.global_model.state_dict())
-        optimizer = optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-        loss_fn = nn.CrossEntropyLoss()
+        # 6D State: [delay, residual_energy, uplink_g, downlink_h, delta_acc, gradient_norm]
+        self.state = np.zeros((self.num_agents, self.state_dim), dtype=np.float64)
+        self.state[:, 1] = self.residual_energies
+        self.state[:, 2] = self.uplink_channel_gain[0, : self.num_agents]
+        self.state[:, 3] = self.downlink_channel_gain[0, : self.num_agents]
+        self.state[:, 4] = 0.0
+        self.state[:, 5] = self.init_gradient_norm
 
-        # Simulate multiple rounds of local training
-        model.train()
-        total_loss = 0
-        total_correct = 0
-        total_samples = 0
-        gradient_norms = []  # Store norms for each batch across all epochs
+        rng = np.random.RandomState(self.seed)
+        self.last_state_bandwidth = rng.uniform(
+            self.min_bandwidth, self.max_bandwidth, self.num_agents
+        )
+        self.last_state_power = rng.uniform(
+            self.min_power, self.max_power, self.num_agents
+        )
+        self.last_state_accuracy = np.zeros(self.num_agents, dtype=np.float64)
+        self.last_state_gradient_norm = np.full(
+            self.num_agents, self.init_gradient_norm, dtype=np.float64
+        )
+        self.last_error_rate = 1.0 if self.final_metric == "err_rate" else 0.0
+        self.last_step_info = {}
+        return self.state.copy()
 
-        for epoch in range(self.number_of_local_epochs):  # Outer loop for epochs
-            epoch_loss = 0  # Track loss for the current epoch
-            epoch_correct = 0  # Track correct predictions for the current epoch
-            epoch_samples = 0  # Track total samples for the current epoch
+    def compute_wireless_metrics(self, bandwidth, power, g_up, h_down, data_size, cpu_freq):
+        """
+        Compute local training & wireless transmission delay and energy using Shannon capacity:
+            R_up   = B * log2(1 + P * g / (N0 * B))
+            T_up   = S_up / R_up
+            E_up   = P * T_up = (P * S_up) / R_up
+            R_down = B * log2(1 + P_server * h / (N0 * B))
+            T_down = S_down / R_down
+        """
+        bw = float(np.maximum(bandwidth, 1e-6))
+        pwr = float(np.maximum(power, 1e-9))
+        freq = float(np.maximum(cpu_freq, 1e-6))
 
-            for data, target in dataloader:  # Inner loop for batches
-                data, target = data.to(self.device), target.to(self.device)
-                optimizer.zero_grad()
-                output = model(data)
-                loss = loss_fn(output, target)
-                loss.backward()
+        snr_up = (pwr * float(g_up)) / (self.Gaussian_noise * bw)
+        rate_up = bw * np.log2(np.maximum(1.0 + 1e-12, 1.0 + snr_up))
+        time_up = self.upload_data_size / rate_up
+        energy_up = (pwr * self.upload_data_size) / rate_up
 
-                # Calculate gradient norm for this batch
-                total_norm = 0
-                for p in model.parameters():
-                    if p.grad is not None:
-                        param_norm = p.grad.data.norm(
-                            2)  # L2 norm of the gradient
-                        total_norm += param_norm.item() ** 2
-                # Append batch-wise gradient norm
-                gradient_norms.append(total_norm ** 0.5)
+        snr_down = (self.server_trans_power * float(h_down)) / (self.Gaussian_noise * bw)
+        rate_down = bw * np.log2(np.maximum(1.0 + 1e-12, 1.0 + snr_down))
+        time_down = self.download_data_size / rate_down
 
-                optimizer.step()
+        time_train = (
+            self.number_of_local_epochs * self.cpu_cycles * float(data_size) / freq
+        )
+        energy_cmp = (
+            self.number_of_local_epochs
+            * self.capacitance_coefficient
+            * self.cpu_cycles
+            * float(data_size)
+            * (freq ** 2)
+        )
 
-                # Accumulate statistics for this batch
-                epoch_loss += loss.item()
-                epoch_correct += (output.argmax(dim=1) == target).sum().item()
-                epoch_samples += target.size(0)
+        delay = time_train + time_down + time_up
+        energy = energy_cmp + energy_up
+        return {
+            "time_train": float(time_train),
+            "time_down": float(time_down),
+            "time_up": float(time_up),
+            "delay": float(delay),
+            "energy_cmp": float(energy_cmp),
+            "energy_up": float(energy_up),
+            "energy": float(energy),
+            "rate_up": float(rate_up),
+            "rate_down": float(rate_down),
+            "snr_up": float(snr_up),
+            "snr_down": float(snr_down),
+        }
 
-            # Print epoch-wise stats (optional)
-            # print(f"Client: {client_id}, Epoch {epoch + 1}/{self.number_of_local_epochs}: Loss={epoch_loss / epoch_samples:.4f}, Accuracy={epoch_correct / epoch_samples:.4f}")
+    def compute_client_capability(self, time_train, bandwidth, residual_energy):
+        """
+        Compute composite client capability Phi_i using residual energy (not round consumption).
+        """
+        w = self.reward_weights
+        f_compute = 1.0 / (1.0 + float(time_train))
+        f_bandwidth = float(bandwidth) / self.max_bandwidth
+        f_energy = np.clip(float(residual_energy) / self.max_energy, 0.0, 1.0)
+        phi = w["omega1"] * f_compute + w["omega2"] * f_bandwidth + w["omega3"] * f_energy
+        return float(phi), {"f_compute": f_compute, "f_bandwidth": f_bandwidth, "f_energy": f_energy}
 
-            # Accumulate global stats
-            total_loss += epoch_loss
-            total_correct += epoch_correct
-            total_samples += epoch_samples
+    def compute_reward_components(
+        self,
+        delays,
+        energies,
+        residual_energies,
+        bandwidths,
+        powers,
+        raw_bandwidths,
+        raw_powers,
+        last_bandwidths,
+        last_powers,
+        g_up,
+        accuracies,
+        delta_acc,
+        gradient_change,
+    ):
+        """
+        Compute Eq. (39) composite reward components R1..R7 and two SLA violation penalty terms.
+        """
+        w = self.reward_weights
+        delays = np.asarray(delays, dtype=np.float64)
+        energies = np.asarray(energies, dtype=np.float64)
+        residual_energies = np.asarray(residual_energies, dtype=np.float64)
+        bandwidths = np.asarray(bandwidths, dtype=np.float64)
+        powers = np.asarray(powers, dtype=np.float64)
+        last_bandwidths = np.asarray(last_bandwidths, dtype=np.float64)
+        last_powers = np.asarray(last_powers, dtype=np.float64)
+        g_up = np.asarray(g_up, dtype=np.float64)
+        accuracies = np.asarray(accuracies, dtype=np.float64)
+        delta_acc = np.asarray(delta_acc, dtype=np.float64)
+        gradient_change = np.asarray(gradient_change, dtype=np.float64)
 
-        # Calculate final stats across all epochs
-        final_accuracy = total_correct / total_samples  # Overall accuracy
-        # Average gradient norm across all batches
-        avg_gradient_norm = np.mean(gradient_norms)
+        safe_energies = energies + 1e-6
+        safe_delays = delays + 1e-6
 
-        return model.state_dict(), final_accuracy, avg_gradient_norm
+        # R1: convergence stability and latency penalty
+        r1 = -(np.abs(delta_acc) + w["lambda1"] * safe_delays)
 
-    def aggregate_models(self, client_models):
-        global_dict = self.global_model.state_dict()
-        # Only aggregate models for selected clients
-        client_ids = client_models.keys()  # Get keys from client_models
-        for key in global_dict.keys():
-            global_dict[key] = torch.stack(
-                [client_models[client][key] for client in client_ids]).mean(0)
-        self.global_model.load_state_dict(global_dict)
+        # R2: gradient oscillation suppression
+        snr_up = (powers * g_up) / (self.Gaussian_noise * np.maximum(bandwidths, 1e-6))
+        r2_comm = w["lambda1"] * np.log2(np.maximum(1.0 + 1e-12, 1.0 + snr_up))
+        r2 = -(gradient_change + r2_comm)
 
-    def test_fl_performance(self):
-        self.global_model.eval()
-        test_loader = DataLoader(self.test_data, batch_size=32, shuffle=True)
-        correct = 0
-        total = 0
-        with torch.no_grad():
-            for data, target in test_loader:
-                data, target = data.to(self.device), target.to(self.device)
-                output = self.global_model(data)
-                correct += (output.argmax(dim=1) == target).sum().item()
-                total += target.size(0)
-        return 1 - correct / total
+        # R3: resource utilization smoothness (power & bandwidth switching penalty)
+        r3 = -(
+            np.abs(powers - last_powers)
+            + np.abs(bandwidths - last_bandwidths) / self.bandwidth_base_number
+        )
+
+        # R4: training fairness across clients (negative variance of accuracy change)
+        r4 = np.full(self.num_agents, -float(np.var(delta_acc)), dtype=np.float64)
+
+        # R5: system reliability based on remaining (residual) energy
+        r5 = np.where(residual_energies < self.max_energy * 0.1, -1.0, 0.0)
+
+        # R6: energy efficiency of accuracy
+        r6 = accuracies / safe_energies
+
+        # R7: delay efficiency of accuracy
+        r7 = accuracies / safe_delays
+
+        # Two SLA violation rate terms
+        bandwidth_sla_rate = calculate_sla_violation_rate(
+            y_pred=raw_bandwidths, alpha=self.min_bandwidth, beta=self.max_bandwidth
+        )
+        power_sla_rate = calculate_sla_violation_rate(
+            y_pred=raw_powers, alpha=self.min_power, beta=self.max_power
+        )
+
+        rewards = (
+            w["alpha1"] * r1
+            + w["alpha2"] * r2
+            + w["alpha3"] * r3
+            + w["alpha4"] * r4
+            + w["alpha5"] * r5
+            + w["alpha6"] * r6
+            + w["alpha7"] * r7
+            - w["lambda_sla_b"] * bandwidth_sla_rate
+            - w["lambda_sla_p"] * power_sla_rate
+        )
+
+        return {
+            "r1": r1,
+            "r2": r2,
+            "r3": r3,
+            "r4": r4,
+            "r5": r5,
+            "r6": r6,
+            "r7": r7,
+            "bandwidth_sla_rate": float(bandwidth_sla_rate),
+            "power_sla_rate": float(power_sla_rate),
+            "rewards": rewards,
+        }
 
     def step(self, t, actions, writer=None, episode=None):
-        next_states = []
-        # alpha1, alpha2, alpha3, alpha4, alpha5 = 0.2, 0.2, 0.2, 0.2, 0.2
-        alpha1, alpha2, alpha3, alpha4, alpha5 = 1.0, -0.1, -0.2, -0.5, -1.0
-        lambda1 = 0.2
-        b_alpha1, b_alpha2 = -5, -7
-        p_beta1, p_beta2 = -0.2, -0.1
-        Phi_min = 10
-        omega1, omega2, omega3 = 0.5, 0.3, 0.2  # 权重参数（根据实际情况调整）
-        bandwidthes = []
-        powers = []
-        all_client_is_done = 0
-        is_selected_cnt = np.zeros(self.num_agents)
-        agent_info = {}
+        w = self.reward_weights
+        t_idx = int(t) % self.uplink_channel_gain.shape[0]
+        next_states = np.zeros((self.num_agents, self.state_dim), dtype=np.float64)
+
+        bandwidthes = np.zeros(self.num_agents, dtype=np.float64)
+        powers = np.zeros(self.num_agents, dtype=np.float64)
+        raw_bandwidths = np.zeros(self.num_agents, dtype=np.float64)
+        raw_powers = np.zeros(self.num_agents, dtype=np.float64)
+        delays = np.zeros(self.num_agents, dtype=np.float64)
+        energies = np.zeros(self.num_agents, dtype=np.float64)
+        residual_energies = np.zeros(self.num_agents, dtype=np.float64)
+        selected_flags = np.zeros(self.num_agents, dtype=np.int64)
+        is_selected_cnt = np.zeros(self.num_agents, dtype=np.float64)
+        g_up_vec = self.uplink_channel_gain[t_idx, : self.num_agents]
+        h_down_vec = self.downlink_channel_gain[t_idx, : self.num_agents]
+
+        prev_bandwidths = self.last_state_bandwidth.copy()
+        prev_powers = self.last_state_power.copy()
+        depleted_clients = 0
+
         for i, action in enumerate(actions):
-            act_bandwidth, act_power, client_selection = action
+            act_bandwidth_norm, act_power_norm, act_beta_prob = action
 
-            # [delay, energy, self.channel_gain[t, i], accuracy_change, gradient_magnitude]
-            # State transition based on the POMDP design
-            act_bandwidth *= self.bandwidth_base_number
-            # accuracy_change, gradient_magnitude
-            act_bandwidth_number = (b_alpha1 * self.state[i][3] + b_alpha2 * self.state[i][
-                4]) * self.bandwidth_base_number / 100
-            # if act_bandwidth_number != 0:
-            #     print(f'act_bandwidth_number is not zero,is={act_bandwidth_number}')
-            bandwidth = act_bandwidth + act_bandwidth_number
-            bandwidth = np.clip(bandwidth, self.min_bandwidth, self.max_bandwidth)
+            # Map normalized actions [0, 1] to physical units B (Hz), P (W), beta in {0, 1}
+            raw_b = float(act_bandwidth_norm) * self.max_bandwidth
+            raw_p = float(act_power_norm) * self.max_power
+            raw_bandwidths[i] = raw_b
+            raw_powers[i] = raw_p
 
-            bandwidth_state = act_bandwidth
-            bandwidth_state = np.clip(bandwidth_state, self.min_bandwidth, self.max_bandwidth)
-            bandwidthes.append(bandwidth_state)
-            # if bandwidth_state != bandwidth:
-            #     print('bandwidth has changed')
+            # State-feedback adjustment using delta_acc (state[i, 4]) and gradient_norm (state[i, 5])
+            adj_b = (
+                (w["b_alpha1"] * self.state[i, 4] + w["b_alpha2"] * self.state[i, 5])
+                * self.bandwidth_base_number
+                / 100.0
+            )
+            bandwidth = float(np.clip(raw_b + adj_b, self.min_bandwidth, self.max_bandwidth))
+            power = float(
+                np.clip(
+                    raw_p + w["p_beta1"] * self.state[i, 4] + w["p_beta2"] * self.state[i, 5],
+                    self.min_power,
+                    self.max_power,
+                )
+            )
+            bandwidthes[i] = bandwidth
+            powers[i] = power
 
-            # accuracy_change, gradient_magnitude
-            power = act_power + p_beta1 * self.state[i][3] + p_beta2 * self.state[i][4]
-            power = np.clip(power, self.min_power, self.max_power)
+            # Compute corrected wireless delay & energy metrics
+            metrics = self.compute_wireless_metrics(
+                bandwidth=bandwidth,
+                power=power,
+                g_up=g_up_vec[i],
+                h_down=h_down_vec[i],
+                data_size=self.data_set[t_idx, i],
+                cpu_freq=self.cpu_freq[i],
+            )
+            delay = metrics["delay"]
+            energy = metrics["energy"]
+            res_energy = max(0.0, float(self.residual_energies[i]) - energy)
 
-            power_state = act_power
-            power_state = np.clip(power_state, self.min_power, self.max_power)
-            powers.append(power_state)
+            delays[i] = delay
+            energies[i] = energy
+            residual_energies[i] = res_energy
 
-            # if power != power_state:
-            #     print('power has changed')
+            # Client capability check using residual energy
+            phi_i, _ = self.compute_client_capability(
+                time_train=metrics["time_train"],
+                bandwidth=bandwidth,
+                residual_energy=res_energy,
+            )
+            selected_capability = 1 if phi_i >= w["phi_min"] else 0
+            beta_action = 1 if float(act_beta_prob) >= 0.5 else 0
+            client_selection_final = (
+                1 if (beta_action == 1 and selected_capability == 1 and res_energy > 0.0) else 0
+            )
 
-            signal_to_noise_ratio = (power * self.channel_gain[t, i]) / (self.Gaussian_noise * bandwidth)
-            log_input = np.maximum(1e-9, 1 + signal_to_noise_ratio)  # 确保 log_input > 0
+            selected_flags[i] = client_selection_final
+            if client_selection_final == 1:
+                is_selected_cnt[i] = 1.0
+                self.residual_energies[i] = res_energy
+            else:
+                # Non-selected clients do not expend local training/upload energy
+                residual_energies[i] = float(self.residual_energies[i])
 
-            total_energy = self.max_energy
-            energy_cmp = self.number_of_local_epochs * self.capacitance_coefficient * \
-                         self.cpu_cycles * \
-                         self.data_set[t, i] * (self.cpu_freq[i] ** 2)  # 公式4、5
-            # energy_up = (power * self.upload_data_size) / self.bandwidth[t, i] * np.log2(1 + (power *
-            # self.channel_gain[t, i]) / (self.Gaussian_noise * self.bandwidth[t, i]))  # 公式10
-            energy_up = (power * self.upload_data_size) / bandwidth * np.log2(log_input)  # 计算公式10（能量消耗）
-            energy = (energy_cmp + energy_up)
-
-            residual_energy = total_energy - energy
-            # print(f"Client {i + 1},energy: {energy}, Residual Energy: {residual_energy}, energy_up: {energy_up},
-            # energy_cmp: {energy_cmp}")
-
-            time_train = self.number_of_local_epochs * self.cpu_cycles * self.data_set[t, i] / self.cpu_freq[i]  # 公式3
-            snr_server = (self.server_trans_power[t, i] * self.channel_gain[t, i]) / (
-                    self.Gaussian_noise * bandwidth)
-            time_down = self.download_data_size / bandwidth * np.log2(np.maximum(1e-9, 1 + snr_server))  # 公式8、7
-            # time_up = self.upload_data_size / self.bandwidth[t, i] * np.log2(1 + (power * self.channel_gain[t,
-            # i]) / (self.Gaussian_noise * self.bandwidth[t, i]))  # 公式9、6
-            time_up = self.upload_data_size / bandwidth * np.log2(log_input)  # 计算公式9/6（上传时间）
-            delay = time_train + time_down + time_up
+            if self.residual_energies[i] <= 0.0:
+                depleted_clients += 1
 
             if writer is not None:
-                writer.add_scalar(f'Delay/ep_{episode}_agent_{i}', delay, t + 1)
-                writer.add_scalar(
-                    f'Energy/ep_{episode}_agent_{i}', energy, t + 1)
-            # print(f"Client {i + 1}, Delay: {delay},bandwidth:{bandwidth},  time_train: {time_train}, time_down: {
-            # time_down}, time_up: {time_up}")
+                writer.add_scalar(f"Delay/ep_{episode}_agent_{i}", delay, t + 1)
+                writer.add_scalar(f"Energy/ep_{episode}_agent_{i}", energy, t + 1)
+                writer.add_scalar(f"ResidualEnergy/ep_{episode}_agent_{i}", residual_energies[i], t + 1)
 
-            # 计算selected_i
-            f_compute = 1 / time_train  # 计算能力函数
-            f_bandwidth = bandwidth / self.max_bandwidth  # 带宽函数
-            f_energy = energy / self.max_energy  # 能耗函数
-            # 计算综合能力 Φ_i
-            Phi_i = omega1 * f_compute + omega2 * f_bandwidth + omega3 * f_energy
-            # 根据阈值计算 Selected_i
-            selected_i = 1 if Phi_i >= Phi_min else 0
+            self.last_state_bandwidth[i] = bandwidth
+            self.last_state_power[i] = power
 
-            selection_flag = 0 if client_selection > 0.5 else 1  # todo test <=0.5表示选中 >0.5表示没被选中
-            client_selection_final = selection_flag and selected_i
+            # Next channel state uses t+1 if available
+            next_t_idx = (t_idx + 1) % self.uplink_channel_gain.shape[0]
+            next_states[i, 0] = delay
+            next_states[i, 1] = residual_energies[i]
+            next_states[i, 2] = self.uplink_channel_gain[next_t_idx, i]
+            next_states[i, 3] = self.downlink_channel_gain[next_t_idx, i]
 
-            agent_info.setdefault('client_selected_final', [])
-            if agent_info['client_selected_final']:
-                if client_selection_final:
-                    is_selected_cnt[i] += 1
-                    agent_info['client_selected_final'].append(client_selection)
-                else:
-                    agent_info['client_selected_final'].append(0)
-            else:
-                if client_selection_final:
-                    is_selected_cnt[i] += 1
-                    agent_info['client_selected_final'] = [client_selection]
-                else:
-                    agent_info['client_selected_final'] = [0]
-
-            r2_part = lambda1 * np.log2(
-                np.maximum(1e-9, 1 + ((power * self.channel_gain[t, i]) / self.Gaussian_noise)))  # 梯度震荡抑制
-            agent_info.setdefault('r2_part', [])
-            if agent_info['r2_part']:
-                agent_info['r2_part'].append(r2_part)
-            else:
-                agent_info['r2_part'] = [r2_part]
-
-            r3 = -(abs(act_power - self.last_state_power[i]) + abs(
-                act_bandwidth - self.last_state_bandwidth[i]) / self.bandwidth_base_number)  # 资源利用效率
-            agent_info.setdefault('r3', [])
-            if agent_info['r3']:
-                agent_info['r3'].append(r3)
-            else:
-                agent_info['r3'] = [r3]
-
-            r4 = -np.var(self.state[:, 3])  # 训练公平性
-            agent_info.setdefault('r4', [])
-            if agent_info['r4']:
-                agent_info['r4'].append(r4)
-            else:
-                agent_info['r4'] = [r4]
-
-            r5 = -1 if energy < self.max_energy * 0.1 else 0  # 系统可靠性
-            agent_info.setdefault('r5', [])
-            if agent_info['r5']:
-                agent_info['r5'].append(r5)
-            else:
-                agent_info['r5'] = [r5]
-
-            # 确保 energy 和 delay 不为零
-            safe_energy = energy + 1e-6
-            safe_delay = delay + 1e-6
-
-            agent_info.setdefault('energy', [])
-            if agent_info['energy']:
-                agent_info['energy'].append(safe_energy)
-            else:
-                agent_info['energy'] = [safe_energy]
-
-            agent_info.setdefault('delay', [])
-            if agent_info['delay']:
-                agent_info['delay'].append(safe_delay)
-            else:
-                agent_info['delay'] = [safe_delay]
-
-            if residual_energy <= 0:
-                all_client_is_done += 1
-
-            self.last_state_power[i] = power_state
-            self.last_state_bandwidth[i] = bandwidth_state
-
-            next_state = [delay, energy, self.channel_gain[t, i], 0, 0]
-            next_states.append(next_state)
-
-        # test_indices = np.arange(1000)
-        # test_loader = torch.utils.data.DataLoader(
-        #     torch.utils.data.Subset(self.test_set, test_indices), batch_size=1000, shuffle=False
-        # ) # this is for test when coding
-        # FL
-        # TODO train_local_models
+        # Federated local training for selected clients
         self.nets, self.success_mat[t], accuracies, gradient_norms = train_local_models(
-            qvals=agent_info['client_selected_final'],
+            qvals=selected_flags,
             usvec=self.success_mat[t],
             dnums=self.datanumber,
             bsize=self.batch_size_train,
@@ -604,75 +666,104 @@ class WirelessFL:
             lnets=self.nets,
             gnet=self.global_net,
             epochs=self.number_of_local_epochs,
-            # it_per_ep=self.iter_iters,
-            first_iter=t == 0,
+            first_iter=(t == 0),
             init_gradient_norm=self.init_gradient_norm,
             test_loader=None,
             indice_type=self.indice_type,
-            device=self.device
+            device=self.device,
         )
-        # calculate the global model
-        self.global_net, aflag = aggregate_global_model(self.success_mat[t], self.datanumber, self.nets,
-                                                        self.global_net)
 
-        # TODO 下发 global model 给每个客户端
+        # Weighted FedAvg global aggregation
+        self.global_net, aflag = aggregate_global_model(
+            self.success_mat[t], self.datanumber, self.nets, self.global_net
+        )
+
+        # Broadcast updated global model to all clients
+        global_state = copy.deepcopy(self.global_net.model.state_dict())
         for i in range(len(self.nets)):
-            self.nets[i] = copy.deepcopy(self.global_net)
+            self.nets[i].model.load_state_dict(copy.deepcopy(global_state))
 
         if aflag:
-            # calculate the prediction errors at iteration i
-            error_rate = predict_by_global_model(gnet=self.global_net,
-                                                 data=self.test_set,
-                                                 targets=self.test_set.targets,
-                                                 metric=self.final_metric,
-                                                 nsamples=self.n_test_samples,
-                                                 device=self.device)
-
-            print(f'{self.final_metric}:', error_rate)
-
+            metric_val = float(
+                predict_by_global_model(
+                    gnet=self.global_net,
+                    data=self.test_set,
+                    targets=self.test_set.targets,
+                    metric=self.final_metric,
+                    nsamples=self.n_test_samples,
+                    device=self.device,
+                )
+            )
         else:
-            error_rate = self.last_error_rate
+            metric_val = float(self.last_error_rate)
 
         if writer is not None:
             for i, acc in enumerate(accuracies):
-                writer.add_scalar(f'Acc/ep_{episode}_agent_{i}', acc, t + 1)
+                writer.add_scalar(f"Acc/ep_{episode}_agent_{i}", acc, t + 1)
 
-        # rewards
-        accuracies = np.array(accuracies)
-        gradient_norms = np.array(gradient_norms)
-        accuracy_change = abs(accuracies - self.last_state_accuracy)
-        gradient_magnitude = abs(
-            gradient_norms - self.last_state_gradient_norm)
+        accuracies_arr = np.asarray(accuracies, dtype=np.float64)
+        gradient_norms_arr = np.asarray(gradient_norms, dtype=np.float64)
+        delta_acc = accuracies_arr - self.last_state_accuracy
+        gradient_change = np.abs(gradient_norms_arr - self.last_state_gradient_norm)
 
-        accuracy_term = accuracies / np.array(agent_info['energy'])
-        delay_term = accuracies / np.array(agent_info['delay'])
+        # Composite reward (Eq. 39)
+        reward_info = self.compute_reward_components(
+            delays=delays,
+            energies=energies,
+            residual_energies=residual_energies,
+            bandwidths=bandwidthes,
+            powers=powers,
+            raw_bandwidths=raw_bandwidths,
+            raw_powers=raw_powers,
+            last_bandwidths=prev_bandwidths,
+            last_powers=prev_powers,
+            g_up=g_up_vec,
+            accuracies=accuracies_arr,
+            delta_acc=delta_acc,
+            gradient_change=gradient_change,
+        )
+        rewards = reward_info["rewards"]
 
-        r1 = -(accuracy_change + lambda1 * np.array(agent_info['delay']))
+        # Complete 6D state: dim 4 = delta_acc, dim 5 = gradient_norm
+        next_states[:, 4] = delta_acc
+        next_states[:, 5] = gradient_norms_arr
 
-        r2 = -(gradient_magnitude + agent_info['r2_part'])
-        # SLA违反率
-        bandwidth_sla_rate = calculate_sla_violation_rate(y_pred=self.bandwidth_base_number * np.array(
-            [tuple_v[0] for tuple_v in actions]), alpha=self.min_bandwidth, beta=self.max_bandwidth)
-        power_sla_rate = calculate_sla_violation_rate(y_pred=np.array(
-            [tuple_v[1] for tuple_v in actions]), alpha=self.min_power, beta=self.max_power)
-        # print(f'bandwidth_sla_rate={bandwidth_sla_rate}, power_sla_rate={power_sla_rate}')
-        rewards = (alpha1 * r1 + alpha2 * r2 + alpha3 * np.array(agent_info['r3']) + alpha4 * np.array(
-            agent_info['r3']) + alpha5 * np.array(
-            agent_info['r5'])) + accuracy_term + delay_term - bandwidth_sla_rate - power_sla_rate
+        self.last_state_accuracy = accuracies_arr
+        self.last_state_gradient_norm = gradient_norms_arr
 
-        # update state
-        next_states = np.array(next_states)
-        next_states[:, 3] = accuracy_term
-        next_states[:, 4] = gradient_magnitude
-
-        # update last state accuracy and gradient magnitude
-        self.last_state_accuracy = accuracies
-        self.last_state_gradient_norm = gradient_norms
-
-        # check if all clients are done
-        is_done = all_client_is_done == self.num_agents
-        # if is_done:
-        #     print(f"Training is done at step {t}")
+        is_done = bool(depleted_clients == self.num_agents)
         self.state = next_states
-        self.last_error_rate = error_rate
-        return self.state, rewards, error_rate, bandwidthes, powers, is_selected_cnt, is_done
+        self.last_error_rate = metric_val
+
+        self.last_step_info = {
+            "round": int(t + 1),
+            "metric_name": self.final_metric,
+            "metric_value": metric_val,
+            "reward_sum": float(np.sum(rewards)),
+            "avg_delay": float(np.mean(delays)),
+            "avg_energy": float(np.mean(energies)),
+            "total_energy": float(np.sum(energies)),
+            "avg_residual_energy": float(np.mean(residual_energies)),
+            "avg_bandwidth": float(np.mean(bandwidthes)),
+            "avg_power": float(np.mean(powers)),
+            "selected_count": int(np.sum(selected_flags)),
+            "bandwidth_sla_rate": reward_info["bandwidth_sla_rate"],
+            "power_sla_rate": reward_info["power_sla_rate"],
+            "delays": delays,
+            "energies": energies,
+            "residual_energies": residual_energies,
+            "bandwidths": bandwidthes,
+            "powers": powers,
+            "selected_flags": selected_flags,
+            "reward_components": reward_info,
+        }
+
+        return (
+            self.state.copy(),
+            rewards,
+            metric_val,
+            bandwidthes.tolist(),
+            powers.tolist(),
+            is_selected_cnt,
+            is_done,
+        )

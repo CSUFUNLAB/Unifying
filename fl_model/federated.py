@@ -32,10 +32,10 @@ def train_local_models(qvals, usvec, dnums, bsize, data, lnets, gnet, epochs=1, 
         indices = sliding_window_indices(total_length=len(data), window_size=2000, num_windows=len(usvec))
 
     for user in range(len(usvec)):
-        # TODO user_whether_chosen
-        if qvals[user] > 0.5:  # this user is not chosen todo test <=0.5表示选中 >0.5表示没被选中
-            accs.append(0)
-            gradient_norms.append(init_gradient_norm)
+        # Binary selection indicator: 1 means selected, 0 means not selected
+        if int(qvals[user]) == 0:
+            accs.append(0.0)
+            gradient_norms.append(float(init_gradient_norm))
             continue
 
         # Train each neural network:
@@ -84,25 +84,34 @@ def train_local_models(qvals, usvec, dnums, bsize, data, lnets, gnet, epochs=1, 
 
 
 def aggregate_global_model(usvec, kweights, lnets, gnet):
-    # number of users joining the curr iter 加权聚合
-    finalb = np.where(usvec)[0]
+    """
+    Weighted FedAvg global model aggregation:
+        w_global = sum_{n in S} D_n * w_n / sum_{n in S} D_n
+    Includes all participating clients (including single-client and last-client cases)
+    without mutating client model parameters in place.
+    """
+    finalb = np.where(np.asarray(usvec) > 0)[0]
     n_users = len(finalb)
     aflag = False
 
-    # average all users parameters
     if n_users > 0:
-        state_dict_new = lnets[finalb[0]].model.state_dict()
-        for jj, fj in enumerate(finalb):
-            state_dict_curr = lnets[fj].model.state_dict()
-            for key in state_dict_new:
-                if jj == 0:
-                    state_dict_new[key] *= kweights[fj]
-                elif jj < n_users - 1:
-                    state_dict_new[key] += state_dict_curr[key] * kweights[fj]
-                else:
-                    state_dict_new[key] /= kweights[finalb].sum()
+        weights = np.asarray([kweights[fj] for fj in finalb], dtype=np.float64)
+        total_weight = float(weights.sum())
+        if total_weight <= 0.0:
+            return gnet, False
 
-        # initialize these matirces us‘ed for global FL model update
+        ref_state = lnets[finalb[0]].model.state_dict()
+        state_dict_new = {}
+        for key, val in ref_state.items():
+            if torch.is_floating_point(val):
+                acc = torch.zeros_like(val, dtype=torch.float64)
+                for fj, w in zip(finalb, weights):
+                    param = lnets[fj].model.state_dict()[key].detach().to(torch.float64)
+                    acc += param * (w / total_weight)
+                state_dict_new[key] = acc.to(dtype=val.dtype)
+            else:
+                state_dict_new[key] = val.clone()
+
         gnet.model.load_state_dict(state_dict_new)
         aflag = True
 
